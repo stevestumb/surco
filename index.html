@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Surco: tu colección que suena</title>
+<style>
+:root{color-scheme:light;--bg:#dfe4e2;--card:#f7f9f8;--ink:#17222b;--acc:#1f5f8b}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#141c22;--card:#1e2a33;--ink:#e8edeb;--acc:#7fc0ec}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:560px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{margin:0 0 8px;font:700 2rem Georgia,serif}
+button,input,.btn{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--acc);background:var(--card);color:var(--ink)}
+button,.btn{cursor:pointer;display:inline-block}
+input{width:100%;margin:4px 0}
+input[type=file]{display:none}
+.deck{position:relative;background:var(--card);border-radius:14px;padding:18px;margin:12px 0}
+#disc{width:78%;aspect-ratio:1;border-radius:50%;background:repeating-radial-gradient(#111 0 2px,#262626 3px 4px);display:grid;place-items:center;animation:spin 1.8s linear infinite paused}
+#disc.on{animation-play-state:running}
+#label{width:42%;aspect-ratio:1;border-radius:50%;background:var(--acc) center/cover}
+#arm{position:absolute;right:11%;top:8%;width:6px;height:60%;background:#8d999f;border-radius:4px;transform-origin:top;transform:rotate(-8deg);transition:transform .8s}
+.on~#arm{transform:rotate(24deg)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+li{display:flex;gap:10px;align-items:center;margin:8px 0;background:var(--card);padding:8px;border-radius:10px}
+li img{width:56px;height:56px;object-fit:cover}
+li span{flex:1;min-width:0}
+ul{list-style:none;padding:0}
+@media(prefers-reduced-motion:reduce){#disc{animation:none}}
+</style>
+</head>
+<body>
+<h1>Surco</h1>
+<div class="deck"><div id="disc"><div id="label"></div></div><div id="arm"></div></div>
+<p id="now">Elige un disco de tu colección.</p>
+<div class="row">
+<button id="toggle">⏯ Pausa / seguir</button><button id="next">⏭ Siguiente</button>
+</div>
+
+<div class="row">
+<label class="btn">📷 Escanear portada<input id="cover" type="file" accept="image/*" capture="environment"></label>
+<label class="btn">Escanear código de barras<input id="bar" type="file" accept="image/*" capture="environment"></label>
+</div>
+<input id="q" placeholder="O escribe artista y álbum, y pulsa Enter">
+<p id="msg" role="status"></p>
+<ul id="results"></ul>
+
+<h2>Mi colección</h2>
+<ul id="coll"></ul>
+
+<details id="cfg"><summary>Ajustes y conexión</summary>
+<input id="sid" placeholder="Spotify Client ID">
+<input id="gkey" type="password" placeholder="Clave de Google Cloud Vision">
+<input id="dtok" type="password" placeholder="Token personal de Discogs">
+<p>Redirect URI para Spotify: <code id="ruri"></code></p>
+<button id="login">Guardar y conectar Spotify</button>
+</details>
+
+<script src="https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/zxing-browser.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const load=(k,d)=>{try{return JSON.parse(localStorage[k])??d}catch{return d}};
+const save=(k,v)=>localStorage[k]=JSON.stringify(v);
+const say=t=>$('msg').textContent=t;
+const redirect=location.origin+location.pathname;
+let coll=load('coll',[]),tok=load('tok',null),player,device;
+
+for(const k of ['sid','gkey','dtok'])$(k).value=load(k,'');
+$('ruri').textContent=redirect;
+const cfg=()=>['sid','gkey','dtok'].forEach(k=>save(k,$(k).value.trim()));
+['sid','gkey','dtok'].forEach(k=>$(k).onchange=cfg);
+
+/* Spotify: inicio de sesión PKCE */
+const b64=a=>btoa(String.fromCharCode(...new Uint8Array(a))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+$('login').onclick=async()=>{
+  cfg();
+  const v=b64(crypto.getRandomValues(new Uint8Array(48)));save('ver',v);
+  const c=b64(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v)));
+  location='https://accounts.spotify.com/authorize?'+new URLSearchParams({client_id:load('sid'),response_type:'code',redirect_uri:redirect,code_challenge_method:'S256',code_challenge:c,scope:'streaming user-read-email user-read-private user-modify-playback-state user-read-playback-state'});
+};
+async function token(body){
+  const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',body:new URLSearchParams({client_id:load('sid'),...body})});
+  const j=await r.json();
+  if(!r.ok)throw Error('Spotify: vuelve a conectar en Ajustes.');
+  tok={access:j.access_token,refresh:j.refresh_token||tok.refresh,exp:Date.now()+(j.expires_in-60)*1000};save('tok',tok);
+}
+async function access(){
+  if(!tok)throw Error('Conecta Spotify en Ajustes.');
+  if(Date.now()>tok.exp)await token({grant_type:'refresh_token',refresh_token:tok.refresh});
+  return tok.access;
+}
+async function sp(path,opt={}){
+  const r=await fetch('https://api.spotify.com/v1/'+path,{...opt,headers:{Authorization:'Bearer '+await access()}});
+  if(!r.ok)throw Error('Spotify respondió con error '+r.status);
+  const t=await r.text();try{return JSON.parse(t)}catch{return null}
+}
+function startPlayer(){
+  window.onSpotifyWebPlaybackSDKReady=()=>{
+    player=new Spotify.Player({name:'Surco',getOAuthToken:cb=>access().then(cb)});
+    player.addListener('ready',e=>{device=e.device_id;say('Spotify conectado.')});
+    player.addListener('account_error',()=>say('Para reproducir necesitas Spotify Premium.'));
+    player.addListener('player_state_changed',s=>{
+      $('disc').classList.toggle('on',!!s&&!s.paused);
+      const t=s?.track_window.current_track;
+      if(t)$('now').textContent=t.name+' · '+t.artists[0].name;
+    });
+    player.connect();
+  };
+  const s=document.createElement('script');s.src='https://sdk.scdn.co/spotify-player.js';document.body.append(s);
+}
+
+/* Discogs */
+async function dg(path,params={},opt){
+  const r=await fetch('https://api.discogs.com/'+path+'?'+new URLSearchParams({...params,token:load('dtok','')}),opt);
+  if(!r.ok)throw Error('Discogs respondió con error '+r.status+'. Revisa el token.');
+  return r.status===204?null:r.json();
+}
+function item(d,text,action,label){
+  const li=document.createElement('li'),i=new Image(),s=document.createElement('span'),b=document.createElement('button');
+  i.src=d.img||'';i.alt='';s.textContent=text;b.textContent=label;b.onclick=()=>run(()=>action(d));
+  li.append(i,s,b);return li;
+}
+async function search(params){
+  say('Buscando en Discogs…');
+  const j=await dg('database/search',{type:'release',per_page:6,...params});
+  $('results').replaceChildren(...j.results.map(x=>{
+    const d={id:x.id,title:x.title,img:x.cover_image,year:x.year||''};
+    return item(d,`${d.title} ${d.year} ${(x.format||[]).join(', ')}`,add,'Añadir');
+  }));
+  say(j.results.length?'Elige tu edición.':'Sin resultados. Prueba a escribir artista y álbum.');
+}
+async function add(d){
+  if(!coll.some(x=>x.id===d.id)){coll.unshift(d);save('coll',coll);draw()}
+  $('results').replaceChildren();say('Añadido a tu colección.');
+  try{
+    const me=await dg('oauth/identity');
+    await dg(`users/${me.username}/collection/folders/1/releases/${d.id}`,{},{method:'POST'});
+    say('Añadido aquí y en tu colección de Discogs.');
+  }catch{say('Añadido aquí. No se pudo sincronizar con Discogs.')}
+}
+async function play(d){
+  if(!device)throw Error('El tocadiscos aún no está listo. Conecta Spotify en Ajustes.');
+  player.activateElement();
+  const q=d.title.replace(/\*|\(\d+\)/g,'').replace(' - ',' ');
+  const j=await sp('search?'+new URLSearchParams({q,type:'album',limit:1}));
+  const al=j.albums.items[0];
+  if(!al)throw Error('Ese álbum no aparece en Spotify.');
+  $('label').style.backgroundImage=`url("${al.images[0]?.url}")`;
+  await sp('me/player/play?device_id='+device,{method:'PUT',body:JSON.stringify({context_uri:al.uri})});
+  say('Sonando: '+al.name);scrollTo(0,0);
+}
+function draw(){
+  $('coll').replaceChildren(...coll.map(d=>{
+    const li=item(d,`${d.title} ${d.year}`,play,'▶');
+    const x=document.createElement('button');x.textContent='✕';x.ariaLabel='Quitar';
+    x.onclick=()=>{coll=coll.filter(c=>c.id!==d.id);save('coll',coll);draw()};
+    li.append(x);return li;
+  }));
+}
+
+/* Escaneo */
+async function cover(file){
+  if(!load('gkey',''))throw Error('Falta la clave de Google Vision en Ajustes.');
+  say('Reconociendo la portada…');
+  const bmp=await createImageBitmap(file),c=document.createElement('canvas'),k=Math.min(1,1024/Math.max(bmp.width,bmp.height));
+  c.width=bmp.width*k;c.height=bmp.height*k;c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);
+  const r=await fetch('https://vision.googleapis.com/v1/images:annotate?key='+encodeURIComponent(load('gkey')),{method:'POST',body:JSON.stringify({requests:[{image:{content:c.toDataURL('image/jpeg',.85).split(',')[1]},features:[{type:'WEB_DETECTION'}]}]})});
+  const j=await r.json();
+  if(!r.ok)throw Error('Google Vision: '+j.error.message);
+  const w=j.responses[0].webDetection||{};
+  const q=w.bestGuessLabels?.[0]?.label||w.webEntities?.find(e=>e.description)?.description;
+  if(!q)throw Error('No reconocí la portada. Prueba con más luz o el código de barras.');
+  $('q').value=q;await search({q});
+}
+async function barcode(file){
+  say('Leyendo el código…');
+  const url=URL.createObjectURL(file);
+  try{
+    const res=await new ZXingBrowser.BrowserMultiFormatReader().decodeFromImageUrl(url)
+      .catch(()=>{throw Error('No pude leer el código. Acércate y evita reflejos.')});
+    await search({barcode:res.getText()});
+  }finally{URL.revokeObjectURL(url)}
+}
+const run=async f=>{try{await f()}catch(e){say(e.message)}};
+for(const [id,f] of [['cover',cover],['bar',barcode]])
+  $(id).onchange=e=>{const file=e.target.files[0];e.target.value='';if(file)run(()=>f(file))};
+$('q').onkeydown=e=>{if(e.key==='Enter')run(()=>search({q:$('q').value}))};
+$('toggle').onclick=()=>player?.togglePlay();
+$('next').onclick=()=>player?.nextTrack();
+
+draw();
+if(!tok)$('cfg').open=true;
+run(async()=>{
+  const code=new URLSearchParams(location.search).get('code');
+  if(code){await token({grant_type:'authorization_code',code,redirect_uri:redirect,code_verifier:load('ver')});history.replaceState(0,'',redirect)}
+  if(tok)startPlayer();
+});
+</script>
+</body>
+</html>
